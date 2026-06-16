@@ -75,6 +75,10 @@ public class CameraService: NSObject {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
         
+        if session.canSetSessionPreset(.photo) {
+            session.sessionPreset = .photo
+        }
+        
         if let currentInput = self.videoInput {
             session.removeInput(currentInput)
         }

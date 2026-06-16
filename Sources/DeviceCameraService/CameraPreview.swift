@@ -38,7 +38,7 @@ public struct CameraPreview: UIViewRepresentable {
     public func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
         view.videoPreviewLayer.session = session
-        view.videoPreviewLayer.videoGravity = .resizeAspectFill
+        view.videoPreviewLayer.videoGravity = .resizeAspect
         
         let tapGesture = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         view.addGestureRecognizer(tapGesture)
@@ -65,8 +65,19 @@ public struct CameraPreview: UIViewRepresentable {
         
         @objc func handleTap(_ sender: UITapGestureRecognizer) {
             guard let view = sender.view as? PreviewView else { return }
+            
             let viewPoint = sender.location(in: view)
+            
+            let normalizedVideoRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+            
+            let activeVideoArea = view.videoPreviewLayer.layerRectConverted(fromMetadataOutputRect: normalizedVideoRect)
+            
+            guard activeVideoArea.contains(viewPoint) else {
+                return // The user tapped a black bar, simply ignore it.
+            }
+            
             let cameraPoint = view.videoPreviewLayer.captureDevicePointConverted(fromLayerPoint: viewPoint)
+            
             parent.executeHardwareFocus?(cameraPoint)
             parent.updateUIFocusBox?(viewPoint)
         }
