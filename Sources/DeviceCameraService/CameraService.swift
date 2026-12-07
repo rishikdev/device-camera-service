@@ -39,6 +39,16 @@ public class CameraService: NSObject {
     private let photoOutput = AVCapturePhotoOutput()
     private var currentPosition: AVCaptureDevice.Position = .back
     
+    /// Serialises every call on `session` (configuring, starting and stopping it), so they can never interleave.
+    /// AVFoundation throws if `startRunning()` runs while a configuration is still open.
+    private let sessionQueue = DispatchQueue(label: "DeviceCameraService.session")
+    
+    // Rotation handling: keeps the preview and captured photos level as the device or window rotates.
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationObservations: [NSKeyValueObservation] = []
+    private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    private var captureRotationAngle: CGFloat = 0
+    
     public override init() { super.init() }
     
     /// Requests user permissions and configures the physical hardware session.
@@ -52,65 +62,35 @@ public class CameraService: NSObject {
             throw CameraError.permissionDenied
         }
         
-        try configureSession()
+        try await configureSession()
     }
     
     /// Safely powers down the camera hardware and releases background threads.
     /// This should be called when the camera view disappears to preserve battery.
     public func stopCamera() {
-        final class SessionContainer: @unchecked Sendable {
-            let session: AVCaptureSession
-            init(_ session: AVCaptureSession) { self.session = session }
-        }
-        
-        let container = SessionContainer(self.session)
-        Task.detached {
-            if container.session.isRunning {
-                container.session.stopRunning()
-            }
+        let work = SessionWork(session: session, photoOutput: photoOutput)
+        sessionQueue.async {
+            work.stop()
         }
     }
     
-    private func configureSession() throws {
-        session.beginConfiguration()
-        defer { session.commitConfiguration() }
-        
-        if session.canSetSessionPreset(.photo) {
-            session.sessionPreset = .photo
-        }
-        
-        if let currentInput = self.videoInput {
-            session.removeInput(currentInput)
-        }
-        
+    private func configureSession() async throws {
         let device = try findBestCamera(for: currentPosition)
         
         guard let input = try? AVCaptureDeviceInput(device: device) else {
             throw CameraError.deviceUnavailable
         }
         
-        if session.canAddInput(input) {
-            session.addInput(input)
-            self.videoInput = input
-        } else {
-            throw CameraError.configurationFailed
+        let work = SessionWork(session: session, photoOutput: photoOutput, oldInput: videoInput, newInput: input)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            sessionQueue.async {
+                continuation.resume(with: Result { try work.configureAndStart() })
+            }
         }
-        
-        if session.canAddOutput(photoOutput) {
-            session.addOutput(photoOutput)
-        }
+        self.videoInput = input
         
         mapVirtualLenses(for: device)
-        
-        final class SessionContainer: @unchecked Sendable {
-            let session: AVCaptureSession
-            init(_ session: AVCaptureSession) { self.session = session }
-        }
-        
-        let container = SessionContainer(self.session)
-        Task.detached {
-            if !container.session.isRunning { container.session.startRunning() }
-        }
+        startObservingRotation(for: device)
     }
     
     private func findBestCamera(for position: AVCaptureDevice.Position) throws -> AVCaptureDevice {
@@ -172,6 +152,11 @@ public class CameraService: NSObject {
     
     /// Triggers the active hardware to capture a high-resolution photo.
     public func takePhoto() {
+        if let connection = photoOutput.connection(with: .video),
+           connection.isVideoRotationAngleSupported(captureRotationAngle) {
+            connection.videoRotationAngle = captureRotationAngle
+        }
+        
         let settings = AVCapturePhotoSettings()
         if photoOutput.supportedFlashModes.contains(flashMode.avFlashMode) {
             settings.flashMode = flashMode.avFlashMode
@@ -190,8 +175,13 @@ public class CameraService: NSObject {
     
     /// Toggles the hardware session between the front and rear camera modules.
     public func switchCamera() throws {
-        currentPosition = currentPosition == .back ? .front : .back
-        try configureSession()
+        let newPosition: AVCaptureDevice.Position = currentPosition == .back ? .front : .back
+        // Fail straight away if there's no camera to switch to; the session itself is reconfigured on its queue.
+        _ = try findBestCamera(for: newPosition)
+        currentPosition = newPosition
+        Task {
+            try? await configureSession()
+        }
     }
     
     /// Seamlessly jumps to the next available physical optical lens.
@@ -254,6 +244,107 @@ public class CameraService: NSObject {
         } catch {
             throw CameraError.configurationLockFailed(error.localizedDescription)
         }
+    }
+}
+
+// MARK: - Session queue
+/// The session work that runs on `CameraService.sessionQueue`. AVFoundation's objects aren't `Sendable`,
+/// so this carries them to the queue; they're only touched there while it runs.
+private final class SessionWork: @unchecked Sendable {
+    let session: AVCaptureSession
+    let photoOutput: AVCapturePhotoOutput
+    let oldInput: AVCaptureDeviceInput?
+    let newInput: AVCaptureDeviceInput?
+    
+    init(session: AVCaptureSession, photoOutput: AVCapturePhotoOutput,
+         oldInput: AVCaptureDeviceInput? = nil, newInput: AVCaptureDeviceInput? = nil) {
+        self.session = session
+        self.photoOutput = photoOutput
+        self.oldInput = oldInput
+        self.newInput = newInput
+    }
+    
+    func configureAndStart() throws {
+        session.beginConfiguration()
+        
+        if session.canSetSessionPreset(.photo) {
+            session.sessionPreset = .photo
+        }
+        
+        if let oldInput {
+            session.removeInput(oldInput)
+        }
+        
+        guard let newInput, session.canAddInput(newInput) else {
+            // Put the previous camera back so the session stays usable.
+            if let oldInput, session.canAddInput(oldInput) {
+                session.addInput(oldInput)
+            }
+            session.commitConfiguration()
+            throw CameraError.configurationFailed
+        }
+        session.addInput(newInput)
+        
+        if session.canAddOutput(photoOutput) {
+            session.addOutput(photoOutput)
+        }
+        
+        session.commitConfiguration()
+        
+        // Only once the configuration is committed, and on the same queue, so the two can't overlap.
+        if !session.isRunning {
+            session.startRunning()
+        }
+    }
+    
+    func stop() {
+        if session.isRunning {
+            session.stopRunning()
+        }
+    }
+}
+
+// MARK: - Rotation
+extension CameraService {
+    /// Called by `CameraPreview` so the preview angle accounts for where the layer sits in the interface.
+    func attachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
+        previewLayer = layer
+        if let device = videoInput?.device {
+            startObservingRotation(for: device)
+        }
+    }
+    
+    /// A coordinator binds to one device, so this creates a new one whenever the camera changes.
+    private func startObservingRotation(for device: AVCaptureDevice) {
+        rotationObservations.forEach { $0.invalidate() }
+        rotationObservations.removeAll()
+        
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+        rotationCoordinator = coordinator
+        
+        // Apply the current angles; key-value observation only reports later changes.
+        applyPreviewRotation(coordinator.videoRotationAngleForHorizonLevelPreview)
+        captureRotationAngle = coordinator.videoRotationAngleForHorizonLevelCapture
+        
+        // The coordinator delivers its updates on the main queue.
+        rotationObservations.append(
+            coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: .new) { [weak self] _, change in
+                guard let angle = change.newValue else { return }
+                MainActor.assumeIsolated { self?.applyPreviewRotation(angle) }
+            }
+        )
+        rotationObservations.append(
+            coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: .new) { [weak self] _, change in
+                guard let angle = change.newValue else { return }
+                MainActor.assumeIsolated { self?.captureRotationAngle = angle }
+            }
+        )
+    }
+    
+    private func applyPreviewRotation(_ angle: CGFloat) {
+        guard let connection = previewLayer?.connection,
+              connection.isVideoRotationAngleSupported(angle) else { return }
+        connection.videoRotationAngle = angle
     }
 }
 

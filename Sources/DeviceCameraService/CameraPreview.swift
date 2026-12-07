@@ -17,6 +17,7 @@ import SwiftUI
 public struct CameraPreview: UIViewRepresentable {
     
     public let session: AVCaptureSession
+    private let service: CameraService
     public var executeHardwareFocus: ((CGPoint) -> Void)?
     public var updateUIFocusBox: ((CGPoint) -> Void)?
     
@@ -31,6 +32,7 @@ public struct CameraPreview: UIViewRepresentable {
         updateUIFocusBox: ((CGPoint) -> Void)? = nil
     ) {
         self.session = service.session
+        self.service = service
         self.executeHardwareFocus = executeHardwareFocus
         self.updateUIFocusBox = updateUIFocusBox
     }
@@ -39,6 +41,10 @@ public struct CameraPreview: UIViewRepresentable {
         let view = PreviewView()
         view.videoPreviewLayer.session = session
         view.videoPreviewLayer.videoGravity = .resizeAspect
+        service.attachPreviewLayer(view.videoPreviewLayer)
+        view.previewLayerDidMoveToWindow = { [service] layer in
+            service.attachPreviewLayer(layer)
+        }
         
         let tapGesture = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         view.addGestureRecognizer(tapGesture)
@@ -89,6 +95,15 @@ public struct CameraPreview: UIViewRepresentable {
         }
         var videoPreviewLayer: AVCaptureVideoPreviewLayer {
             return layer as! AVCaptureVideoPreviewLayer
+        }
+        
+        var previewLayerDidMoveToWindow: (@MainActor (AVCaptureVideoPreviewLayer) -> Void)?
+        
+        /// A rotation coordinator measures the layer's position in a window, which it only has once attached.
+        public override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else { return }
+            previewLayerDidMoveToWindow?(videoPreviewLayer)
         }
     }
 }
